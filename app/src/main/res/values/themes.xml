@@ -1,0 +1,9 @@
+<resources>
+    <style name="Theme.HakimiPet" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">#8C6BFF</item>
+        <item name="colorPrimaryVariant">#5B3CC4</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="android:statusBarColor">#140E26</item>
+        <item name="android:windowBackground">#140E26</item>
+    </style>
+</resources>
