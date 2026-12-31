@@ -1,502 +1,874 @@
 package com.hakimi.pet
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
-import android.app.Service
+import android.animation.AnimatorSet
+import android.animation.ObjectAnimator
+import android.app.*
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.graphics.PixelFormat
-import android.hardware.Sensor
-import android.hardware.SensorEvent
-import android.hardware.SensorEventListener
-import android.hardware.SensorManager
-import android.os.Build
-import android.os.Handler
-import android.os.IBinder
-import android.os.Looper
-import android.os.VibrationEffect
-import android.os.Vibrator
-import android.view.Gravity
-import android.view.LayoutInflater
-import android.view.MotionEvent
-import android.view.VelocityTracker
-import android.view.View
-import android.view.WindowManager
-import android.widget.ImageView
-import android.widget.LinearLayout
-import android.widget.TextView
-import androidx.core.app.NotificationCompat
+import android.graphics.drawable.Animatable
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.*
+import android.provider.Settings
+import android.view.*
+import android.view.animation.OvershootInterpolator
+import android.widget.*
 import kotlin.math.abs
-import kotlin.math.roundToInt
+import kotlin.math.hypot
 import kotlin.random.Random
 
-class PetOverlayService : Service(), SensorEventListener {
+class PetOverlayService : Service() {
 
     companion object {
         @Volatile
         var isRunning: Boolean = false
-        const val ACTION_UPDATE_CONFIG = "com.hakimi.pet.UPDATE_CONFIG"
-        const val ACTION_STOP = "com.hakimi.pet.STOP"
-        private const val CHANNEL_ID = "hakimi_pet_channel"
-        private const val NOTIF_ID = 101
+        const val ACTION_STOP = "com.hakimi.pet.ACTION_STOP"
     }
 
     private lateinit var windowManager: WindowManager
-    private lateinit var overlayView: View
+    private lateinit var packManager: LocalPackManager
+    private lateinit var rootLayout: FrameLayout
+    private lateinit var petImage: ImageView
+    private lateinit var bubbleText: TextView
     private lateinit var layoutParams: WindowManager.LayoutParams
-    private lateinit var ivPet: ImageView
-    private lateinit var tvBubble: TextView
-    private lateinit var menuBar: LinearLayout
-    private lateinit var btnLock: TextView
 
+    private var panelView: View? = null
     private val handler = Handler(Looper.getMainLooper())
-    private var sensorManager: SensorManager? = null
-    private var accelerometer: Sensor? = null
+    private var breathAnimator: ObjectAnimator? = null
+    private var velocityTracker: VelocityTracker? = null
 
-    private var isLocked = false
-    private var isMenuVisible = false
-    private var breathExpand = true
+    private var petSizePx: Int = 460
+    private var isLocked: Boolean = false
+    private var isPatrolEnabled: Boolean = true
+    private var isPeeking: Boolean = false
+    private var currentPose: String = "idle"
+    private var facingSign: Float = 1f
 
-    // Physics state (Da Fei Yu style throw + bounce + gravity)
-    private var vx = 0f
-    private var vy = 0f
-    private var gx = 0f
-    private var gy = 0f
-    private var isDragging = false
+    private var comboCount: Int = 0
+    private var lastTapTime: Long = 0L
+    private var rubDistanceAccum: Float = 0f
+    private var rubLevel: Int = 0
+    private var isDragging: Boolean = false
+    private var isRubbing: Boolean = false
 
-    private var screenW = 1080
-    private var screenH = 2400
+    private var initialX = 0
+    private var initialY = 0
+    private var initialTouchX = 0f
+    private var initialTouchY = 0f
+    private var lastTouchX = 0f
+    private var lastTouchY = 0f
+    private var flingVx = 0f
+    private var flingVy = 0f
+    private var isFlinging = false
+    private var isWalking = false
+    private var walkTargetX = 0
 
-    private val headLines = listOf(
-        "呼噜噜……就准你摸这一次猫耳哦。",
-        "手法还行嘛，四芒星发卡别给我蹭歪了~",
-        "嗯……再多挠两下下巴，今晚就乖乖听你话。"
-    )
-    private val bodyLines = listOf(
-        "呀！别乱戳奇怪的地方啦！",
-        "都说了人家是星辰 AI 不是随便让你捏的哈基米！",
-        "呜……再戳我就用尾巴把你屏幕全挡住！"
-    )
-    private val legLines = listOf(
-        "喂喂！手指往白丝上蹭什么呢，大色猫！",
-        "蕾丝边都被你戳皱了啦，真拿你没办法……",
-        "看够了没？再盯下去要收你冰镇蜂蜜水当门票咯~"
-    )
-    private val feedLines = listOf(
-        "咕嘟咕嘟——冰镇蜂蜜水最高！好感度 +999！",
-        "算你懂事！喝完这杯就继续贴着你陪你玩~"
-    )
-    private val throwLines = listOf(
-        "哇呀呀——别把我甩飞啦，会撞到屏幕边缘的！",
-        "慢点甩！尾巴上的星芒链子都要晃掉啦~"
-    )
+    private val resetIdleRunnable = Runnable {
+        comboCount = 0
+        rubLevel = 0
+        isPeeking = false
+        applyPose("idle")
+        petImage.rotation = 0f
+        bubbleText.visibility = View.GONE
+        scheduleSleep()
+    }
 
-    private var hideBubbleRunnable: Runnable? = null
-    private var resetPoseRunnable: Runnable? = null
-    private var longPressRunnable: Runnable? = null
-
-    private val breathRunnable = object : Runnable {
-        override fun run() {
-            if (!isDragging) {
-                val targetScaleY = if (breathExpand) 1.025f else 1.0f
-                val targetTransY = if (breathExpand) -dp2px(3).toFloat() else 0f
-                breathExpand = !breathExpand
-                ivPet.animate()
-                    .scaleY(targetScaleY)
-                    .translationY(targetTransY)
-                    .setDuration(1500)
-                    .start()
-            }
-            handler.postDelayed(this, 1550)
+    private val sleepRunnable = Runnable {
+        if (!isDragging && !isFlinging && !isPeeking && currentPose == "idle") {
+            stopWalk()
+            applyPose("sleep")
+            packManager.playEventVoice("sleep")
+            showBubble(packManager.currentPack().sleepLines.random())
         }
     }
 
-    private val physicsRunnable = object : Runnable {
+    private val longPressRunnable = Runnable {
+        if (!isDragging && !isRubbing) {
+            packManager.vibrate("light")
+            showControlPanel()
+        }
+    }
+
+    private val patrolScheduler = object : Runnable {
         override fun run() {
-            if (!isDragging && !isLocked) {
-                val gravityOn = PetPrefs.isGravityEnabled(this@PetOverlayService)
-                val bounceOn = PetPrefs.isBounceEnabled(this@PetOverlayService)
-
-                if (gravityOn) {
-                    vx += gx * 0.45f
-                    vy += gy * 0.45f
-                }
-
-                if (abs(vx) > 0.6f || abs(vy) > 0.6f) {
-                    val viewW = overlayView.width.coerceAtLeast(dp2px(120))
-                    val viewH = overlayView.height.coerceAtLeast(dp2px(160))
-                    val maxX = (screenW - viewW).coerceAtLeast(0)
-                    val maxY = (screenH - viewH).coerceAtLeast(0)
-
-                    var nx = layoutParams.x + vx.roundToInt()
-                    var ny = layoutParams.y + vy.roundToInt()
-
-                    val restitution = if (bounceOn) 0.72f else 0f
-                    var bounced = false
-
-                    if (nx < 0) {
-                        nx = 0
-                        vx = -vx * restitution
-                        bounced = true
-                    } else if (nx > maxX) {
-                        nx = maxX
-                        vx = -vx * restitution
-                        bounced = true
-                    }
-
-                    if (ny < 0) {
-                        ny = 0
-                        vy = -vy * restitution
-                        bounced = true
-                    } else if (ny > maxY) {
-                        ny = maxY
-                        vy = -vy * restitution
-                        bounced = true
-                    }
-
-                    if (bounced && bounceOn && (abs(vx) > 8f || abs(vy) > 8f)) {
-                        playBounceAnim()
-                    }
-
-                    layoutParams.x = nx
-                    layoutParams.y = ny
-                    try {
-                        windowManager.updateViewLayout(overlayView, layoutParams)
-                    } catch (_: Exception) {
-                    }
-
-                    val friction = if (gravityOn) 0.94f else 0.92f
-                    vx *= friction
-                    vy *= friction
-                } else {
-                    vx = 0f
-                    vy = 0f
-                }
+            if (isPatrolEnabled && !isLocked && !isDragging && !isFlinging && !isPeeking && currentPose == "idle") {
+                startRandomWalk()
             }
-            handler.postDelayed(this, 16) // ~60fps physics loop
+            handler.postDelayed(this, Random.nextLong(10000L, 18000L))
+        }
+    }
+
+    private val walkStepRunnable = object : Runnable {
+        override fun run() {
+            if (!isWalking || isDragging || isLocked) {
+                stopWalk()
+                return
+            }
+            val diff = walkTargetX - layoutParams.x
+            if (abs(diff) <= 8) {
+                stopWalk()
+                applyPose("idle")
+                return
+            }
+            val step = if (diff > 0) 6 else -6
+            layoutParams.x += step
+            updateOverlaySafely()
+            handler.postDelayed(this, 16L)
+        }
+    }
+
+    private val flingStepRunnable = object : Runnable {
+        override fun run() {
+            if (!isFlinging) return
+            val dm = resources.displayMetrics
+            val maxX = (dm.widthPixels - petSizePx).coerceAtLeast(0)
+            val maxY = (dm.heightPixels - (petSizePx * 1.45f).toInt()).coerceAtLeast(0)
+
+            layoutParams.x += (flingVx * 0.016f).toInt()
+            layoutParams.y += (flingVy * 0.016f).toInt()
+
+            var bounced = false
+            if (layoutParams.x < 0) {
+                layoutParams.x = 0
+                flingVx = abs(flingVx) * 0.72f
+                bounced = true
+            } else if (layoutParams.x > maxX) {
+                layoutParams.x = maxX
+                flingVx = -abs(flingVx) * 0.72f
+                bounced = true
+            }
+
+            if (layoutParams.y < 60) {
+                layoutParams.y = 60
+                flingVy = abs(flingVy) * 0.72f
+                bounced = true
+            } else if (layoutParams.y > maxY) {
+                layoutParams.y = maxY
+                flingVy = -abs(flingVy) * 0.72f
+                bounced = true
+            }
+
+            if (bounced) {
+                packManager.vibrate("light")
+                playBounceAnimation(1.12f, 0.88f)
+            }
+
+            flingVx *= 0.94f
+            flingVy *= 0.94f
+            petImage.rotation = (flingVx * 0.008f).coerceIn(-28f, 28f)
+            updateOverlaySafely()
+
+            if (hypot(flingVx.toDouble(), flingVy.toDouble()) < 80.0) {
+                isFlinging = false
+                ObjectAnimator.ofFloat(petImage, "rotation", petImage.rotation, 0f).apply {
+                    duration = 280
+                    interpolator = OvershootInterpolator(2f)
+                    start()
+                }
+                scheduleResetIdle(1600L)
+            } else {
+                handler.postDelayed(this, 16L)
+            }
         }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    override fun onCreate() {
-        super.onCreate()
-        isRunning = true
-        startForeground(NOTIF_ID, buildNotification())
-
-        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        val dm = resources.displayMetrics
-        screenW = dm.widthPixels
-        screenH = dm.heightPixels
-
-        overlayView = LayoutInflater.from(this).inflate(R.layout.overlay_pet, null)
-        ivPet = overlayView.findViewById(R.id.ivPet)
-        tvBubble = overlayView.findViewById(R.id.tvBubble)
-        menuBar = overlayView.findViewById(R.id.menuBar)
-        btnLock = overlayView.findViewById(R.id.btnLock)
-
-        val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        } else {
-            @Suppress("DEPRECATION")
-            WindowManager.LayoutParams.TYPE_PHONE
-        }
-
-        layoutParams = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            overlayType,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = (screenW * 0.52f).roundToInt()
-            y = (screenH * 0.55f).roundToInt()
-        }
-
-        applyConfig()
-        setupTouchListener()
-        setupMenuButtons()
-
-        windowManager.addView(overlayView, layoutParams)
-        showBubble("本哈基米上线！戳我、双击喂水、甩飞撞墙都可以哦~", 4200)
-
-        sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
-        accelerometer = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
-        updateSensorRegistration()
-
-        handler.postDelayed(breathRunnable, 1200)
-        handler.postDelayed(physicsRunnable, 16)
-    }
-
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_STOP -> {
-                stopSelf()
-                return START_NOT_STICKY
-            }
-            ACTION_UPDATE_CONFIG -> {
-                applyConfig()
-                updateSensorRegistration()
-            }
+        if (intent?.action == ACTION_STOP) {
+            stopSelf()
+            return START_NOT_STICKY
         }
         return START_STICKY
     }
 
-    private fun applyConfig() {
-        val sizeDp = PetPrefs.getSizeDp(this)
-        val lp = ivPet.layoutParams
-        lp.width = dp2px(sizeDp)
-        lp.height = dp2px((sizeDp * 4f / 3f).roundToInt())
-        ivPet.layoutParams = lp
-
-        val alphaPct = PetPrefs.getAlphaPercent(this)
-        ivPet.alpha = (alphaPct / 100f).coerceIn(0.4f, 1.0f)
+    override fun onCreate() {
+        super.onCreate()
+        isRunning = true
+        startKeepAliveForeground()
+        packManager = LocalPackManager(this)
+        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        initOverlayView()
+        startBreathingAnimation()
+        scheduleSleep()
+        handler.postDelayed(patrolScheduler, 9000L)
     }
 
-    private fun updateSensorRegistration() {
-        sensorManager?.unregisterListener(this)
-        if (PetPrefs.isGravityEnabled(this) && accelerometer != null) {
-            sensorManager?.registerListener(this, accelerometer, SensorManager.SENSOR_DELAY_GAME)
+    private fun startKeepAliveForeground() {
+        val channelId = "hakimi_pet_v4"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ch = NotificationChannel(channelId, "哈基米桌宠保活", NotificationManager.IMPORTANCE_LOW)
+            getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
+        }
+        val notif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, channelId)
         } else {
-            gx = 0f
-            gy = 0f
+            @Suppress("DEPRECATION") Notification.Builder(this)
+        }.setContentTitle("哈基米动态桌宠运行中")
+            .setContentText("长按 0.6 秒打开衣橱/动作点播 · 锁定位置后可来回顺毛揉搓")
+            .setSmallIcon(android.R.drawable.star_on)
+            .build()
+        startForeground(1001, notif)
+    }
+
+    private fun getOverlayType(): Int {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
         }
     }
 
-    private fun setupTouchListener() {
-        var downRawX = 0f
-        var downRawY = 0f
-        var startWinX = 0
-        var startWinY = 0
-        var hasMoved = false
-        var lastTapTime = 0L
-        var velocityTracker: VelocityTracker? = null
+    private fun initOverlayView() {
+        rootLayout = FrameLayout(this)
 
-        ivPet.setOnTouchListener { v, event ->
-            when (event.actionMasked) {
+        petImage = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = FrameLayout.LayoutParams(petSizePx, (petSizePx * 1.35f).toInt()).apply {
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                topMargin = 80
+            }
+        }
+        applyPose("idle")
+
+        val bubbleBg = GradientDrawable().apply {
+            setColor(Color.parseColor("#EB241B35"))
+            cornerRadius = 36f
+            setStroke(2, Color.parseColor("#FF9CD2"))
+        }
+
+        bubbleText = TextView(this).apply {
+            background = bubbleBg
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            setPadding(26, 14, 26, 14)
+            visibility = View.GONE
+            maxWidth = 460
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            }
+        }
+
+        rootLayout.addView(petImage)
+        rootLayout.addView(bubbleText)
+
+        layoutParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            getOverlayType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 220
+            y = 700
+        }
+
+        setupTouchInteractions()
+        windowManager.addView(rootLayout, layoutParams)
+    }
+
+    private fun applyPose(pose: String) {
+        currentPose = pose
+        (petImage.drawable as? Animatable)?.stop()
+
+        val pack = packManager.currentPack()
+        if (pack.isBuiltin) {
+            petImage.setImageResource(packManager.getBuiltinDrawable(pose))
+        } else {
+            val drawable = packManager.getPoseDrawable(pose)
+            if (drawable != null) {
+                petImage.setImageDrawable(drawable)
+                (drawable as? Animatable)?.start()
+            } else {
+                petImage.setImageResource(packManager.getBuiltinDrawable(pose))
+            }
+        }
+    }
+
+    private fun setFacing(faceRight: Boolean) {
+        facingSign = if (faceRight) 1f else -1f
+        petImage.scaleX = facingSign
+    }
+
+    private fun startRandomWalk() {
+        val dm = resources.displayMetrics
+        val maxX = (dm.widthPixels - petSizePx).coerceAtLeast(100)
+        val target = Random.nextInt(30, maxX)
+        if (abs(target - layoutParams.x) < 90) return
+
+        walkTargetX = target
+        setFacing(target > layoutParams.x)
+        isWalking = true
+        applyPose("walk")
+        handler.post(walkStepRunnable)
+    }
+
+    private fun stopWalk() {
+        isWalking = false
+        handler.removeCallbacks(walkStepRunnable)
+    }
+
+    private fun stopFling() {
+        isFlinging = false
+        handler.removeCallbacks(flingStepRunnable)
+    }
+
+    private fun setupTouchInteractions() {
+        petImage.setOnTouchListener { v, event ->
+            when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
-                    downRawX = event.rawX
-                    downRawY = event.rawY
-                    startWinX = layoutParams.x
-                    startWinY = layoutParams.y
-                    hasMoved = false
-                    isDragging = true
-                    vx = 0f
-                    vy = 0f
+                    stopWalk()
+                    stopFling()
+                    handler.removeCallbacks(sleepRunnable)
+                    isDragging = false
+                    isRubbing = false
+                    rubDistanceAccum = 0f
+
+                    initialX = layoutParams.x
+                    initialY = layoutParams.y
+                    initialTouchX = event.rawX
+                    initialTouchY = event.rawY
+                    lastTouchX = event.rawX
+                    lastTouchY = event.rawY
 
                     velocityTracker?.recycle()
-                    velocityTracker = VelocityTracker.obtain()
-                    velocityTracker?.addMovement(event)
+                    velocityTracker = VelocityTracker.obtain().apply { addMovement(event) }
 
-                    longPressRunnable?.let { handler.removeCallbacks(it) }
-                    longPressRunnable = Runnable {
-                        if (!hasMoved) {
-                            isMenuVisible = !isMenuVisible
-                            menuBar.visibility = if (isMenuVisible) View.VISIBLE else View.GONE
-                            vibrateShort()
-                        }
-                    }
-                    handler.postDelayed(longPressRunnable!!, 600)
+                    handler.postDelayed(longPressRunnable, 600L)
                     true
                 }
 
                 MotionEvent.ACTION_MOVE -> {
                     velocityTracker?.addMovement(event)
-                    val dx = event.rawX - downRawX
-                    val dy = event.rawY - downRawY
-                    if (abs(dx) > 14f || abs(dy) > 14f) {
-                        hasMoved = true
-                        longPressRunnable?.let { handler.removeCallbacks(it) }
-                        if (!isLocked) {
-                            layoutParams.x = (startWinX + dx).roundToInt()
-                            layoutParams.y = (startWinY + dy).roundToInt()
-                            try {
-                                windowManager.updateViewLayout(overlayView, layoutParams)
-                            } catch (_: Exception) {
+                    val dx = event.rawX - initialTouchX
+                    val dy = event.rawY - initialTouchY
+                    val stepDist = hypot((event.rawX - lastTouchX).toDouble(), (event.rawY - lastTouchY).toDouble()).toFloat()
+
+                    if (isLocked) {
+                        if (abs(dx) > 16 || abs(dy) > 16) {
+                            if (!isRubbing) {
+                                isRubbing = true
+                                handler.removeCallbacks(longPressRunnable)
+                            }
+                            rubDistanceAccum += stepDist
+                            if (rubDistanceAccum >= 110f) {
+                                rubDistanceAccum = 0f
+                                handleRubTick()
                             }
                         }
+                    } else if (abs(dx) > 18 || abs(dy) > 18) {
+                        if (!isDragging) {
+                            isDragging = true
+                            isPeeking = false
+                            handler.removeCallbacks(longPressRunnable)
+                            applyPose("drag")
+                            packManager.playEventVoice("drag")
+                            showBubble(packManager.currentPack().dragLines.random())
+                        }
+                        layoutParams.x = initialX + dx.toInt()
+                        layoutParams.y = initialY + dy.toInt()
+                        updateOverlaySafely()
+
+                        val vx = event.rawX - lastTouchX
+                        petImage.rotation = (vx * 0.8f).coerceIn(-25f, 25f)
                     }
+
+                    lastTouchX = event.rawX
+                    lastTouchY = event.rawY
                     true
                 }
 
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    isDragging = false
-                    longPressRunnable?.let { handler.removeCallbacks(it) }
-
-                    if (hasMoved && !isLocked && PetPrefs.isBounceEnabled(this)) {
-                        velocityTracker?.computeCurrentVelocity(16, 120f)
-                        val velX = velocityTracker?.xVelocity ?: 0f
-                        val velY = velocityTracker?.yVelocity ?: 0f
-                        if (abs(velX) > 6f || abs(velY) > 6f) {
-                            vx = velX * 1.15f
-                            vy = velY * 1.15f
-                            setPose(R.drawable.hakimi_shy, 2400)
-                            showBubble(throwLines.random(), 2400)
-                        }
-                    } else if (!hasMoved) {
-                        val now = System.currentTimeMillis()
-                        if (now - lastTapTime < 300) {
-                            lastTapTime = 0L
-                            playBounceAnim()
-                            setPose(R.drawable.hakimi_happy, 4200)
-                            showBubble(feedLines.random(), 3600)
+                    handler.removeCallbacks(longPressRunnable)
+                    if (isRubbing) {
+                        isRubbing = false
+                        scheduleResetIdle(2400L)
+                    } else if (isDragging) {
+                        isDragging = false
+                        handleDragRelease()
+                    } else {
+                        if (isPeeking) {
+                            popOutFromEdge()
                         } else {
-                            lastTapTime = now
-                            val ratioY = event.y / v.height.coerceAtLeast(1)
-                            playBounceAnim()
-                            when {
-                                ratioY < 0.30f -> {
-                                    setPose(R.drawable.hakimi_happy, 3500)
-                                    showBubble(headLines.random(), 3200)
-                                }
-                                ratioY < 0.65f -> {
-                                    setPose(R.drawable.hakimi_shy, 3500)
-                                    showBubble(bodyLines.random(), 3200)
-                                }
-                                else -> {
-                                    setPose(R.drawable.hakimi_shy, 3800)
-                                    showBubble(legLines.random(), 3500)
-                                }
-                            }
+                            handleZonedTap(event.y / v.height.coerceAtLeast(1))
                         }
                     }
-
                     velocityTracker?.recycle()
                     velocityTracker = null
                     true
                 }
-
                 else -> false
             }
         }
     }
 
-    private fun setupMenuButtons() {
-        overlayView.findViewById<TextView>(R.id.btnSmall).setOnClickListener {
-            val next = (PetPrefs.getSizeDp(this) - 20).coerceAtLeast(90)
-            PetPrefs.setSizeDp(this, next)
-            applyConfig()
+    private fun handleDragRelease() {
+        val dm = resources.displayMetrics
+        velocityTracker?.computeCurrentVelocity(1000)
+        val vx = velocityTracker?.xVelocity ?: 0f
+        val vy = velocityTracker?.yVelocity ?: 0f
+
+        if (layoutParams.x < -petSizePx * 0.28f) {
+            layoutParams.x = (-petSizePx * 0.45f).toInt()
+            petImage.rotation = 0f
+            setFacing(true)
+            isPeeking = true
+            applyPose("peek")
+            packManager.playEventVoice("peek")
+            showBubble("先躲边上偷看你，点我就蹦出来哦~")
+            updateOverlaySafely()
+            handler.postDelayed({ bubbleText.visibility = View.GONE }, 2000L)
+            return
+        } else if (layoutParams.x > dm.widthPixels - petSizePx * 0.72f) {
+            layoutParams.x = (dm.widthPixels - petSizePx * 0.55f).toInt()
+            petImage.rotation = 0f
+            setFacing(false)
+            isPeeking = true
+            applyPose("peek")
+            packManager.playEventVoice("peek")
+            showBubble("贴边乖乖看着你啦，随时点我出来~")
+            updateOverlaySafely()
+            handler.postDelayed({ bubbleText.visibility = View.GONE }, 2000L)
+            return
         }
-        overlayView.findViewById<TextView>(R.id.btnBig).setOnClickListener {
-            val next = (PetPrefs.getSizeDp(this) + 20).coerceAtMost(270)
-            PetPrefs.setSizeDp(this, next)
-            applyConfig()
+
+        if (hypot(vx.toDouble(), vy.toDouble()) > 950.0) {
+            flingVx = vx.coerceIn(-3600f, 3600f)
+            flingVy = vy.coerceIn(-3600f, 3600f)
+            isFlinging = true
+            handler.post(flingStepRunnable)
+            return
         }
-        btnLock.setOnClickListener {
-            isLocked = !isLocked
-            btnLock.text = if (isLocked) "解锁" else "锁定"
-            showBubble(
-                if (isLocked) "已锁定位置，不怕误拖走我啦~" else "解锁啦，可以随便拎我甩飞~",
-                2200
-            )
+
+        ObjectAnimator.ofFloat(petImage, "rotation", petImage.rotation, 0f).apply {
+            duration = 320
+            interpolator = OvershootInterpolator(2.5f)
+            start()
         }
-        overlayView.findViewById<TextView>(R.id.btnClose).setOnClickListener {
-            stopSelf()
-        }
+        scheduleResetIdle(1800L)
     }
 
-    private fun setPose(drawableRes: Int, holdMs: Long) {
-        resetPoseRunnable?.let { handler.removeCallbacks(it) }
-        ivPet.setImageResource(drawableRes)
-        if (drawableRes != R.drawable.hakimi_idle) {
-            resetPoseRunnable = Runnable {
-                ivPet.setImageResource(R.drawable.hakimi_idle)
-            }
-            handler.postDelayed(resetPoseRunnable!!, holdMs)
-        }
+    private fun popOutFromEdge() {
+        val dm = resources.displayMetrics
+        isPeeking = false
+        layoutParams.x = if (layoutParams.x < dm.widthPixels / 2) 60 else (dm.widthPixels - petSizePx - 60)
+        updateOverlaySafely()
+        applyPose("happy")
+        playBounceAnimation(1.1f, 0.9f)
+        packManager.playEventVoice("head")
+        showBubble("我又蹦出来啦~")
+        scheduleResetIdle(2000L)
     }
 
-    private fun showBubble(text: String, durationMs: Long) {
-        hideBubbleRunnable?.let { handler.removeCallbacks(it) }
-        tvBubble.text = text
-        tvBubble.visibility = View.VISIBLE
-        hideBubbleRunnable = Runnable {
-            tvBubble.visibility = View.GONE
-        }
-        handler.postDelayed(hideBubbleRunnable!!, durationMs)
-    }
-
-    private fun playBounceAnim() {
-        ivPet.animate().cancel()
-        ivPet.animate()
-            .scaleX(1.08f).scaleY(0.91f).setDuration(85)
-            .withEndAction {
-                ivPet.animate()
-                    .scaleX(0.96f).scaleY(1.05f).setDuration(100)
-                    .withEndAction {
-                        ivPet.animate().scaleX(1f).scaleY(1f).setDuration(110).start()
-                    }.start()
-            }.start()
-    }
-
-    private fun vibrateShort() {
-        val vibrator = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator ?: return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            vibrator.vibrate(VibrationEffect.createOneShot(25, VibrationEffect.DEFAULT_AMPLITUDE))
+    private fun handleRubTick() {
+        rubLevel++
+        val pack = packManager.currentPack()
+        if (rubLevel >= 8) {
+            rubLevel = 0
+            applyPose("burst")
+            packManager.playEventVoice("burst", 1500L)
+            packManager.vibrate("burst")
+            playTrembleAnimation()
+            showBubble(pack.burstLines.random())
+            scheduleResetIdle(3500L)
         } else {
-            @Suppress("DEPRECATION")
-            vibrator.vibrate(25)
+            if (currentPose != "rub") applyPose("rub")
+            packManager.playEventVoice("rub", 1800L)
+            packManager.vibrate("rub")
+            playJiggleAnimation()
+            showBubble(pack.rubLines.random())
+            scheduleResetIdle(2400L)
         }
     }
 
-    override fun onSensorChanged(event: SensorEvent?) {
-        if (event?.sensor?.type == Sensor.TYPE_ACCELEROMETER) {
-            // Tilt phone -> slide Hakimi
-            gx = -event.values[0]
-            gy = event.values[1] - 3.5f
+    private fun handleZonedTap(ratioY: Float) {
+        val now = System.currentTimeMillis()
+        comboCount = if (now - lastTapTime < 1500L) comboCount + 1 else 1
+        lastTapTime = now
+        val pack = packManager.currentPack()
+
+        if (comboCount >= 6) {
+            applyPose("burst")
+            packManager.playEventVoice("burst")
+            packManager.vibrate("burst")
+            playTrembleAnimation()
+            showBubble(pack.burstLines.random())
+            scheduleResetIdle(3600L)
+            return
+        }
+
+        when {
+            ratioY < 0.28f -> {
+                applyPose("happy")
+                packManager.playEventVoice("head")
+                packManager.vibrate("light")
+                playBounceAnimation(1.06f, 0.94f)
+                showBubble(pack.headLines.random())
+            }
+            ratioY < 0.58f -> {
+                applyPose("tease")
+                packManager.playEventVoice("body")
+                packManager.vibrate("bouncy")
+                playJiggleAnimation()
+                showBubble(pack.bodyLines.random())
+            }
+            else -> {
+                applyPose("shy")
+                packManager.playEventVoice("feet")
+                packManager.vibrate("bouncy")
+                playBounceAnimation(0.92f, 1.08f)
+                showBubble(pack.feetLines.random())
+            }
+        }
+        scheduleResetIdle(2600L)
+    }
+
+    private fun triggerManualAction(pose: String, voiceEvent: String, line: String, keepLoop: Boolean) {
+        stopWalk()
+        stopFling()
+        handler.removeCallbacks(resetIdleRunnable)
+        handler.removeCallbacks(sleepRunnable)
+        applyPose(pose)
+        packManager.playEventVoice(voiceEvent)
+        if (pose == "burst") {
+            packManager.vibrate("burst")
+            playTrembleAnimation()
+        } else {
+            playJiggleAnimation()
+        }
+        showBubble(line)
+        if (!keepLoop) {
+            scheduleResetIdle(3800L)
+        } else {
+            handler.postDelayed({ bubbleText.visibility = View.GONE }, 2800L)
         }
     }
 
-    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    private fun startBreathingAnimation() {
+        breathAnimator = ObjectAnimator.ofFloat(petImage, "scaleY", 1f, 1.03f, 1f).apply {
+            duration = 2400
+            repeatCount = ObjectAnimator.INFINITE
+            start()
+        }
+    }
 
-    private fun buildNotification(): Notification {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "哈基米桌宠后台运行",
-                NotificationManager.IMPORTANCE_LOW
+    private fun playBounceAnimation(sx: Float, sy: Float) {
+        val animX = ObjectAnimator.ofFloat(petImage, "scaleX", facingSign, facingSign * sx, facingSign)
+        val animY = ObjectAnimator.ofFloat(petImage, "scaleY", 1f, sy, 1f)
+        AnimatorSet().apply {
+            playTogether(animX, animY)
+            duration = 280
+            interpolator = OvershootInterpolator(2f)
+            start()
+        }
+    }
+
+    private fun playJiggleAnimation() {
+        val sx = ObjectAnimator.ofFloat(
+            petImage, "scaleX",
+            facingSign, facingSign * 1.12f, facingSign * 0.93f, facingSign * 1.05f, facingSign
+        )
+        val sy = ObjectAnimator.ofFloat(petImage, "scaleY", 1f, 0.90f, 1.08f, 0.96f, 1f)
+        val rot = ObjectAnimator.ofFloat(petImage, "rotation", 0f, -5f, 5f, -3f, 0f)
+        AnimatorSet().apply {
+            playTogether(sx, sy, rot)
+            duration = 460
+            start()
+        }
+    }
+
+    private fun playTrembleAnimation() {
+        val tx = ObjectAnimator.ofFloat(petImage, "translationX", 0f, -14f, 14f, -10f, 10f, -6f, 6f, 0f)
+        val sy = ObjectAnimator.ofFloat(petImage, "scaleY", 1f, 0.92f, 1.05f, 0.94f, 1f)
+        AnimatorSet().apply {
+            playTogether(tx, sy)
+            duration = 550
+            start()
+        }
+    }
+
+    private fun showBubble(text: String) {
+        bubbleText.text = text
+        bubbleText.visibility = View.VISIBLE
+    }
+
+    private fun scheduleResetIdle(delayMs: Long) {
+        handler.removeCallbacks(resetIdleRunnable)
+        handler.postDelayed(resetIdleRunnable, delayMs)
+    }
+
+    private fun scheduleSleep() {
+        handler.removeCallbacks(sleepRunnable)
+        handler.postDelayed(sleepRunnable, 45000L)
+    }
+
+    private fun updateOverlaySafely() {
+        try {
+            windowManager.updateViewLayout(rootLayout, layoutParams)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun showControlPanel() {
+        dismissControlPanel()
+
+        val dm = resources.displayMetrics
+        val backdrop = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#99000000"))
+            setOnClickListener { dismissControlPanel() }
+        }
+
+        val cardBg = GradientDrawable().apply {
+            setColor(Color.parseColor("#F51C1629"))
+            cornerRadius = 42f
+            setStroke(3, Color.parseColor("#FF8EC7"))
+        }
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBg
+            setPadding(34, 34, 34, 34)
+            isClickable = true
+            layoutParams = FrameLayout.LayoutParams(
+                (dm.widthPixels * 0.88f).toInt(),
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            ).apply { gravity = Gravity.CENTER }
+        }
+
+        val titleView = TextView(this).apply {
+            text = "✨ 哈基米动态衣橱 (${packManager.packs.size} 套)"
+            setTextColor(Color.parseColor("#FFB6D9"))
+            textSize = 16f
+            setPadding(0, 0, 0, 14)
+        }
+        card.addView(titleView)
+
+        if (!packManager.hasStoragePermission()) {
+            card.addView(makeButton("🔓 授权读取 Download/HakimiPacks 文件夹", "#D81B60") {
+                dismissControlPanel()
+                openAllFilesPermissionSettings()
+            })
+        }
+
+        val actionLabel = TextView(this).apply {
+            text = "🎬 动作点播（点一下立刻表演）："
+            setTextColor(Color.parseColor("#D1C4E9"))
+            textSize = 12f
+            setPadding(0, 6, 0, 6)
+        }
+        card.addView(actionLabel)
+
+        val pack = packManager.currentPack()
+        val actionRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        actionRow.addView(makeRowButton("💃 热舞", "#AD1457") {
+            dismissControlPanel()
+            triggerManualAction("dance", "dance", pack.danceLines.random(), keepLoop = true)
+        })
+        actionRow.addView(makeRowButton("😘 卖萌", "#8E24AA") {
+            dismissControlPanel()
+            triggerManualAction("tease", "body", pack.bodyLines.random(), keepLoop = true)
+        })
+        actionRow.addView(makeRowButton("💥 破防", "#C2185B") {
+            dismissControlPanel()
+            triggerManualAction("burst", "burst", pack.burstLines.random(), keepLoop = false)
+        })
+        actionRow.addView(makeRowButton("😴 打盹", "#5E35B1") {
+            dismissControlPanel()
+            triggerManualAction("sleep", "sleep", pack.sleepLines.random(), keepLoop = true)
+        })
+        card.addView(actionRow)
+
+        val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row1.addView(makeRowButton("🎲 每日盲盒", "#7B1FA2") {
+            val picked = packManager.randomPack()
+            applyPose("idle")
+            playJiggleAnimation()
+            showBubble(picked.dressLine)
+            scheduleResetIdle(2800L)
+            dismissControlPanel()
+        })
+        row1.addView(makeRowButton("🔄 刷新套装", "#3949AB") {
+            val count = packManager.scanPacks()
+            applyPose("idle")
+            showBubble("刷新完毕！已加载 $count 套造型与语音~")
+            scheduleResetIdle(2500L)
+            showControlPanel()
+        })
+        card.addView(row1)
+
+        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row2.addView(makeRowButton(if (isPatrolEnabled) "🚶 巡逻开" else "🛑 巡逻关", "#4527A0") {
+            isPatrolEnabled = !isPatrolEnabled
+            if (!isPatrolEnabled) stopWalk()
+            showControlPanel()
+        })
+        row2.addView(makeRowButton(if (isLocked) "🤲 顺毛中(锁)" else "🔓 可拖动", "#4527A0") {
+            isLocked = !isLocked
+            if (isLocked) {
+                stopWalk()
+                showBubble("已锁定！直接用手指在我身上来回顺毛揉搓吧~")
+                scheduleResetIdle(2500L)
+            }
+            showControlPanel()
+        })
+        row2.addView(makeRowButton(if (packManager.isMuted) "🔇 静音" else "🔊 声音开", "#4527A0") {
+            packManager.isMuted = !packManager.isMuted
+            showControlPanel()
+        })
+        card.addView(row2)
+
+        val row3 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row3.addView(makeRowButton("➕ 放大", "#37474F") { resizePet(70) })
+        row3.addView(makeRowButton("➖ 缩小", "#37474F") { resizePet(-70) })
+        row3.addView(makeRowButton("❌ 关闭", "#B71C1C") {
+            dismissControlPanel()
+            stopSelf()
+        })
+        card.addView(row3)
+
+        val listLabel = TextView(this).apply {
+            text = "👗 套装图鉴（同步切换造型、动图、声线与台词）："
+            setTextColor(Color.parseColor("#D1C4E9"))
+            textSize = 12f
+            setPadding(0, 14, 0, 8)
+        }
+        card.addView(listLabel)
+
+        val scrollView = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (dm.heightPixels * 0.32f).toInt()
             )
-            val nm = getSystemService(NotificationManager::class.java)
-            nm.createNotificationChannel(channel)
         }
 
-        val openAppIntent = PendingIntent.getActivity(
-            this, 0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE
-        )
+        val listContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        packManager.packs.forEachIndexed { idx, p ->
+            val isSelected = idx == packManager.currentIndex
+            listContainer.addView(
+                makeButton(
+                    text = (if (isSelected) "▶ " else "${idx + 1}. ") + p.title,
+                    bgHex = if (isSelected) "#AD1457" else "#2D2542"
+                ) {
+                    val chosen = packManager.selectPack(idx)
+                    applyPose("idle")
+                    playJiggleAnimation()
+                    showBubble(chosen.dressLine)
+                    scheduleResetIdle(2800L)
+                    dismissControlPanel()
+                }
+            )
+        }
+        scrollView.addView(listContainer)
+        card.addView(scrollView)
 
-        val stopIntent = PendingIntent.getService(
-            this, 1,
-            Intent(this, PetOverlayService::class.java).apply { action = ACTION_STOP },
-            PendingIntent.FLAG_IMMUTABLE
-        )
+        val closeHint = TextView(this).apply {
+            text = "支持透明 .webp/.gif 动图与序列帧 · 点空白处关闭"
+            setTextColor(Color.parseColor("#9E9E9E"))
+            textSize = 11f
+            gravity = Gravity.CENTER
+            setPadding(0, 14, 0, 0)
+        }
+        card.addView(closeHint)
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("哈基米桌宠运行中")
-            .setContentText("点击打开设置，长按桌宠可锁定或关闭")
-            .setContentIntent(openAppIntent)
-            .addAction(0, "关闭桌宠", stopIntent)
-            .setOngoing(true)
-            .build()
+        backdrop.addView(card)
+
+        val panelParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            getOverlayType(),
+            0,
+            PixelFormat.TRANSLUCENT
+        )
+        panelView = backdrop
+        windowManager.addView(backdrop, panelParams)
     }
 
-    private fun dp2px(dp: Int): Int =
-        (dp * resources.displayMetrics.density).roundToInt()
+    private fun dismissControlPanel() {
+        panelView?.let {
+            try {
+                windowManager.removeView(it)
+            } catch (_: Exception) {
+            }
+        }
+        panelView = null
+    }
+
+    private fun makeButton(text: String, bgHex: String, onClick: () -> Unit): TextView {
+        val bg = GradientDrawable().apply {
+            setColor(Color.parseColor(bgHex))
+            cornerRadius = 20f
+        }
+        return TextView(this).apply {
+            this.text = text
+            background = bg
+            setTextColor(Color.WHITE)
+            textSize = 12.5f
+            gravity = Gravity.CENTER
+            setPadding(16, 18, 16, 18)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(0, 6, 0, 6) }
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun makeRowButton(text: String, bgHex: String, onClick: () -> Unit): TextView {
+        return makeButton(text, bgHex, onClick).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            ).apply { setMargins(5, 6, 5, 6) }
+        }
+    }
+
+    private fun openAllFilesPermissionSettings() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                    data = Uri.parse("package:$packageName")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(intent)
+            } catch (_: Exception) {
+                startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+            }
+        }
+    }
+
+    private fun resizePet(deltaPx: Int) {
+        petSizePx = (petSizePx + deltaPx).coerceIn(260, 860)
+        petImage.layoutParams = (petImage.layoutParams as FrameLayout.LayoutParams).apply {
+            width = petSizePx
+            height = (petSizePx * 1.35f).toInt()
+        }
+        petImage.requestLayout()
+    }
 
     override fun onDestroy() {
         super.onDestroy()
         isRunning = false
+        dismissControlPanel()
+        stopWalk()
+        stopFling()
+        breathAnimator?.cancel()
         handler.removeCallbacksAndMessages(null)
-        sensorManager?.unregisterListener(this)
-        try {
-            windowManager.removeView(overlayView)
-        } catch (_: Exception) {
+        velocityTracker?.recycle()
+        packManager.release()
+        if (::rootLayout.isInitialized) {
+            try {
+                windowManager.removeView(rootLayout)
+            } catch (_: Exception) {
+            }
         }
     }
 }
