@@ -26,7 +26,7 @@ class PetOverlayService : Service() {
         var isRunning: Boolean = false
         const val ACTION_STOP = "com.hakimi.pet.ACTION_STOP"
         const val ACTION_UPDATE_CONFIG = "com.hakimi.pet.ACTION_UPDATE_CONFIG"
-   
+    }
 
     private lateinit var windowManager: WindowManager
     private lateinit var packManager: LocalPackManager
@@ -181,6 +181,10 @@ class PetOverlayService : Service() {
         if (intent?.action == ACTION_STOP) {
             stopSelf()
             return START_NOT_STICKY
+        }
+        if (intent?.action == ACTION_UPDATE_CONFIG && ::packManager.isInitialized) {
+            packManager.scanPacks()
+            applyPose("idle")
         }
         return START_STICKY
     }
